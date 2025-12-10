@@ -1,0 +1,231 @@
+*** Begin Patch
+*** Add File: kernel/sched/cfs_io_debug.c
++/*
++ * cfs_io_debug.c
++ *
++ * Small helper to provide /proc interface for enabling/disabling
++ * CFS I/O-wait diagnostics logging at runtime.
++ *
++ * Author: generated patch for user
++ */
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/slab.h>
++
++/* exported flag used by fair.c */
++int cfs_io_debug_enabled = 0;
++EXPORT_SYMBOL_GPL(cfs_io_debug_enabled);
++
++static ssize_t cfs_io_write(struct file *file, const char __user *buf,
++                           size_t count, loff_t *ppos)
++{
++    char kbuf[16];
++    long val = 0;
++
++    if (count >= sizeof(kbuf))
++        return -EINVAL;
++
++    if (copy_from_user(kbuf, buf, count))
++        return -EFAULT;
++    kbuf[count] = 0;
++
++    if (kstrtol(kbuf, 0, &val) == 0) {
++        if (val)
++            cfs_io_debug_enabled = 1;
++        else
++            cfs_io_debug_enabled = 0;
++    } else
++        return -EINVAL;
++
++    return count;
++}
++
++static int cfs_io_show(struct seq_file *m, void *v)
++{
++    seq_printf(m, "%d\n", cfs_io_debug_enabled);
++    return 0;
++}
++
++static int cfs_io_open(struct inode *inode, struct file *file)
++{
++    return single_open(file, cfs_io_show, NULL);
++}
++
++static const struct file_operations cfs_io_fops = {
++    .owner   = THIS_MODULE,
++    .open    = cfs_io_open,
++    .read    = seq_read,
++    .write   = cfs_io_write,
++    .llseek  = seq_lseek,
++    .release = single_release,
++};
++
++static int __init cfs_io_debug_init(void)
++{
++    struct proc_dir_entry *p;
++    p = proc_create("cfs_io_debug", 0644, NULL, &cfs_io_fops);
++    if (!p) {
++        pr_warn("cfs_io_debug: failed to create /proc entry\n");
++        return -ENOMEM;
++    }
++    pr_info("cfs_io_debug: proc interface created (/proc/cfs_io_debug)\n");
++    return 0;
++}
++
++static void __exit cfs_io_debug_exit(void)
++{
++    remove_proc_entry("cfs_io_debug", NULL);
++    pr_info("cfs_io_debug: proc interface removed\n");
++}
++
++module_init(cfs_io_debug_init);
++module_exit(cfs_io_debug_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("patch-generated");
++MODULE_DESCRIPTION("CFS I/O-wait debug proc interface");
++
+*** End Add File
+
+*** Begin Patch
+*** Update File: kernel/sched/Makefile
+@@
+ obj-$(CONFIG_FAIR_GROUP_SCHED)	+= group-scheduling.o
+ obj-y				+= sched_core.o sched_idle.o sched_stress.o
+ obj-y				+= sched_debug.o sched_global.o
++obj-y				+= cfs_io_debug.o
+ obj-y				+= cpupri.o rt.o stop_task.o wakeup.o
+*** End Patch
+
+*** Begin Patch
+*** Update File: include/linux/sched.h
+@@
+ 	struct sched_statistics  statistics;
+-    int            io_wait_count;
++    /* Extended I/O-wait detection and logging fields */
++    int                     io_wait_count;          /* detected IO-wait events */
++    u64                     io_wait_last_reset_ns;  /* last reset timestamp (ns) */
++    u32                     io_wait_window_us;      /* detection window in microseconds */
++    u16                     io_wait_seq;            /* hysteresis sequence counter */
++    bool                    io_wait_saturated;      /* saturation guard flag */
++    bool                    io_wait_logging_enabled;/* per-entity logging preference */
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 	int                             depth;
+*** End Patch
+
+*** Begin Patch
+*** Update File: kernel/sched/fair.c
+@@
+         if (initial && sched_feat(START_DEBIT))
+                 vruntime += sched_vslice(cfs_rq, se);
+ 
+-    if (entity_is_task(curr)) {
+-        struct task_struct *curtask = task_of(curr);
+-        trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
+-        cgroup_account_cputime(curtask, delta_exec);
+-        account_group_exec_runtime(curtask, delta_exec);
+-    
+-        /* I/O Wait Detection */
+-        if (curtask->__state == TASK_UNINTERRUPTIBLE) {
+-            curr->io_wait_count++;
+-        } else if (delta_exec > 1000000) {
+-            curr->io_wait_count = 0;
+-        }
+-    }
++    /*
++     * Extended I/O-wait detection & optionally rate-limited logging.
++     * Design goals:
++     *  - detect likely I/O sleeps (TASK_UNINTERRUPTIBLE / in_iowait)
++     *  - use hysteresis to avoid flip-flopping
++     *  - protect against runaway counters (saturation)
++     *  - provide runtime on/off via /proc/cfs_io_debug
++     */
++    if (entity_is_task(curr)) {
++        struct task_struct *curtask = task_of(curr);
++        u64 now_ns = ktime_get_ns();
++        u64 delta_exec_ns = (u64)delta_exec * 1000ULL; /* delta_exec given in us */
++
++        /* bookkeeping of standard accounting (keep original behaviour) */
++        trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
++        cgroup_account_cputime(curtask, delta_exec);
++        account_group_exec_runtime(curtask, delta_exec);
++
++        /* init defaults if zero */
++        if (curr->io_wait_window_us == 0)
++            curr->io_wait_window_us = 5000; /* default 5ms */
++
++        /* sanity: very old timestamps -> reset */
++        if (now_ns && curr->io_wait_last_reset_ns &&
++            now_ns - curr->io_wait_last_reset_ns > NSEC_PER_SEC * 60) {
++            /* if >60s passed since last reset, clear counters */
++            curr->io_wait_count = 0;
++            curr->io_wait_seq = 0;
++            curr->io_wait_saturated = false;
++            curr->io_wait_last_reset_ns = now_ns;
++        }
++
++        /* detect IO-like state */
++        bool io_like = false;
++        if (curtask->__state == TASK_UNINTERRUPTIBLE || curtask->in_iowait) {
++            io_like = true;
++        } else {
++            /* if previous short execs were observed within window, treat as io */
++            if (curr->io_wait_seq > 0) {
++                u64 since_last = now_ns - curr->io_wait_last_reset_ns;
++                if (since_last <= (u64)curr->io_wait_window_us * 1000ULL)
++                    io_like = true;
++            }
++        }
++
++        /* update counters with hysteresis and saturation guards */
++        if (io_like) {
++            if (!curr->io_wait_saturated) {
++                curr->io_wait_count++;
++                curr->io_wait_seq++;
++                /* saturate at a very large but bounded value */
++                if (curr->io_wait_count > 1000000) {
++                    curr->io_wait_count = 1000000;
++                    curr->io_wait_saturated = true;
++                }
++            }
++            /* extend/reset the last reset_ts as marker for window calculation */
++            curr->io_wait_last_reset_ns = now_ns;
++        } else {
++            /* decrease hysteresis gradually */
++            if (curr->io_wait_seq > 0)
++                curr->io_wait_seq--;
++
++            /* long CPU bursts reset IO detection */
++            if (delta_exec_ns > 20 * 1000000ULL) { /* >20ms */
++                curr->io_wait_count = 0;
++                curr->io_wait_saturated = false;
++                curr->io_wait_seq = 0;
++            }
++        }
++
++        /*
++         * Optional runtime logging: controlled globally by /proc/cfs_io_debug
++         * and opt-in per-entity via io_wait_logging_enabled (defaults false).
++         * Rate-limited to prevent spam.
++         */
++        extern int cfs_io_debug_enabled;
++        if (cfs_io_debug_enabled && curr->io_wait_logging_enabled) {
++            static DEFINE_RATELIMIT_STATE(cfs_io_rl, 1 * HZ, 10);
++            const int IO_LOG_THRESHOLD = 3;
++            if (curr->io_wait_count >= IO_LOG_THRESHOLD && __ratelimit(&cfs_io_rl)) {
++                pr_info("CFS-IO: pid=%d comm=%s st=%ld io_count=%d seq=%u delta_exec_us=%llu\n",
++                        curtask->pid, curtask->comm, curtask->__state,
++                        curr->io_wait_count, curr->io_wait_seq,
++                        (unsigned long long)delta_exec);
++            }
++        }
++    }
+ 
+         /* sleeps up to a single latency don't count. */
+         if (!initial) {
+                 unsigned long thresh = sysctl_sched_latency;
+*** End Patch
