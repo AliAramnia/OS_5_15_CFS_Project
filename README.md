@@ -2,9 +2,9 @@
 ===
 # group1
 
-Authors:  
+Author:  
 - Ali Aramnia — s338956@studenti.polito.it  
-- Mobin Shaker — s339385@studenti.polito.it  
+  
 
 Project Name: Blue  
 GitHub Page: [aliaramnia.github.io](https://aliaramnia.github.io)  
