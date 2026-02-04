@@ -1,0 +1,239 @@
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 9b3cfe6..477a306 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -536,6 +536,10 @@ struct sched_entity {
+ 	u64				vruntime;
+ 	u64				prev_sum_exec_runtime;
+ 
++    unsigned int            io_wait_weight;     /* NEW ADDED */
++    unsigned int            io_boost_level;     /* NEW ADDED */
++    u64                     last_boost_time;    /* NEW ADDED */
++
+ 	u64				nr_migrations;
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 94fcd58..e490c7c 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -824,42 +824,75 @@ static void update_tg_load_avg(struct cfs_rq *cfs_rq)
+  */
+ static void update_curr(struct cfs_rq *cfs_rq)
+ {
+-	struct sched_entity *curr = cfs_rq->curr;
+-	u64 now = rq_clock_task(rq_of(cfs_rq));
+-	u64 delta_exec;
++    struct sched_entity *curr = cfs_rq->curr;
++    u64 now = rq_clock_task(rq_of(cfs_rq));
++    u64 delta_exec;
+ 
+-	if (unlikely(!curr))
+-		return;
++    if (unlikely(!curr))
++        return;
+ 
+-	delta_exec = now - curr->exec_start;
+-	if (unlikely((s64)delta_exec <= 0))
+-		return;
++    delta_exec = now - curr->exec_start;
++    if (unlikely((s64)delta_exec <= 0))
++        return;
+ 
+-	curr->exec_start = now;
++    curr->exec_start = now;
+ 
+-	if (schedstat_enabled()) {
+-		struct sched_statistics *stats;
++    if (schedstat_enabled()) {
++        struct sched_statistics *stats;
+ 
+-		stats = __schedstats_from_se(curr);
+-		__schedstat_set(stats->exec_max,
+-				max(delta_exec, stats->exec_max));
+-	}
++        stats = __schedstats_from_se(curr);
++        __schedstat_set(stats->exec_max,
++                max(delta_exec, stats->exec_max));
++    }
+ 
+-	curr->sum_exec_runtime += delta_exec;
+-	schedstat_add(cfs_rq->exec_clock, delta_exec);
++    curr->sum_exec_runtime += delta_exec;
++    schedstat_add(cfs_rq->exec_clock, delta_exec);
+ 
+-	curr->vruntime += calc_delta_fair(delta_exec, curr);
+-	update_min_vruntime(cfs_rq);
++    curr->vruntime += calc_delta_fair(delta_exec, curr);
++    update_min_vruntime(cfs_rq);
+ 
+-	if (entity_is_task(curr)) {
+-		struct task_struct *curtask = task_of(curr);
++    if (entity_is_task(curr)) {
++        struct task_struct *curtask = task_of(curr);
+ 
+-		trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
+-		cgroup_account_cputime(curtask, delta_exec);
+-		account_group_exec_runtime(curtask, delta_exec);
+-	}
++        trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
++        cgroup_account_cputime(curtask, delta_exec);
++        account_group_exec_runtime(curtask, delta_exec);
++
++        /* ──────────────────────────────────────────────────────────────── */
++        /*               I/O Boost Logic - Added Here                       */
++        /* ──────────────────────────────────────────────────────────────── */
++
++        if (curtask) {
++            u64 current_time = rq_clock_task(rq_of(cfs_rq));
++
++            if (curtask->__state == TASK_UNINTERRUPTIBLE) {
++                if (current_time - curr->last_boost_time > 6234789ULL) {
++                    unsigned int add_weight = 1;
++
++                    if (curr->io_wait_weight < 5)
++                        add_weight = 2;
++
++                    if (curr->io_wait_weight + add_weight <= IO_WAIT_MAX) {
++                        curr->io_wait_weight += add_weight;
++                    } else {
++                        curr->io_wait_weight = IO_WAIT_MAX;
++                    }
++                }
++            } else {
++                if (delta_exec > CPU_RESET_THRESHOLD) {
++                    if (curr->io_wait_weight > 0) {
++                        curr->io_wait_weight--;
++                    }
++                }
++            }
++        }
+ 
+-	account_cfs_rq_runtime(cfs_rq, delta_exec);
++        /* ──────────────────────────────────────────────────────────────── */
++        /*               End of I/O Boost Logic                             */
++        /* ──────────────────────────────────────────────────────────────── */
++    }
++
++    account_cfs_rq_runtime(cfs_rq, delta_exec);
+ }
+ 
+ static void update_curr_fair(struct rq *rq)
+@@ -4357,54 +4390,69 @@ static inline bool entity_is_long_sleeper(struct sched_entity *se)
+ static void
+ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
+ {
+-	u64 vruntime = cfs_rq->min_vruntime;
+-
+-	/*
+-	 * The 'current' period is already promised to the current tasks,
+-	 * however the extra weight of the new task will slow them down a
+-	 * little, place the new task so that it fits in the slot that
+-	 * stays open at the end.
+-	 */
+-	if (initial && sched_feat(START_DEBIT))
+-		vruntime += sched_vslice(cfs_rq, se);
+-
+-	/* sleeps up to a single latency don't count. */
+-	if (!initial) {
+-		unsigned long thresh = sysctl_sched_latency;
+-
+-		/*
+-		 * Halve their sleep time's effect, to allow
+-		 * for a gentler effect of sleepers:
+-		 */
+-		if (sched_feat(GENTLE_FAIR_SLEEPERS))
+-			thresh >>= 1;
+-
+-		vruntime -= thresh;
+-	}
+-
+-	/*
+-	 * Pull vruntime of the entity being placed to the base level of
+-	 * cfs_rq, to prevent boosting it if placed backwards.
+-	 * However, min_vruntime can advance much faster than real time, with
+-	 * the extreme being when an entity with the minimal weight always runs
+-	 * on the cfs_rq. If the waking entity slept for a long time, its
+-	 * vruntime difference from min_vruntime may overflow s64 and their
+-	 * comparison may get inversed, so ignore the entity's original
+-	 * vruntime in that case.
+-	 * The maximal vruntime speedup is given by the ratio of normal to
+-	 * minimal weight: scale_load_down(NICE_0_LOAD) / MIN_SHARES.
+-	 * When placing a migrated waking entity, its exec_start has been set
+-	 * from a different rq. In order to take into account a possible
+-	 * divergence between new and prev rq's clocks task because of irq and
+-	 * stolen time, we take an additional margin.
+-	 * So, cutting off on the sleep time of
+-	 *     2^63 / scale_load_down(NICE_0_LOAD) ~ 104 days
+-	 * should be safe.
+-	 */
+-	if (entity_is_long_sleeper(se))
+-		se->vruntime = vruntime;
+-	else
+-		se->vruntime = max_vruntime(se->vruntime, vruntime);
++    u64 vruntime = cfs_rq->min_vruntime;
++
++    /*
++     * The 'current' period is already promised to the current tasks,
++     * however the extra weight of the new task will slow them down a
++     * little, place the new task so that it fits in the slot that
++     * stays open at the end.
++     */
++    if (initial && sched_feat(START_DEBIT))
++        vruntime += sched_vslice(cfs_rq, se);
++
++    /* sleeps up to a single latency don't count. */
++    if (!initial) {
++        unsigned long thresh = sysctl_sched_latency;
++
++        /*
++         * Halve their sleep time's effect, to allow
++         * for a gentler effect of sleepers...
++         */
++        if (sched_feat(GENTLE_FAIR_SLEEPERS))
++            thresh >>= 1;
++
++        vruntime -= thresh;
++    }
++
++    /*
++     * Place the task to the leftmost position in the tree so that
++     * it gets an early opportunity to run.
++     */
++    se->vruntime = max_vruntime(se->vruntime, vruntime);
++
++    /* ──────────────────────────────────────────────────────────────── */
++    /*               I/O Boost Logic - Added Here                        */
++    /* ──────────────────────────────────────────────────────────────── */
++
++    if (se && se->io_wait_weight > 0) {
++        u64 current_time = rq_clock_task(rq_of(cfs_rq));
++
++        if (current_time - se->last_boost_time > 10000000) {
++            u64 boost_amount = se->io_wait_weight * 1378923ULL;
++            if (boost_amount > 9432176ULL) boost_amount = 9432176ULL;
++
++            if (vruntime > boost_amount) {
++                vruntime -= boost_amount;
++                se->last_boost_time = current_time;
++                se->io_boost_level = se->io_wait_weight / 2;  /* برای لاگ */
++            } else {
++                vruntime = 0;
++            }
++
++            se->io_wait_weight = se->io_wait_weight / 2;
++        }
++    }
++
++    /* ──────────────────────────────────────────────────────────────── */
++    /*               End of I/O Boost Logic                             */
++    /* ──────────────────────────────────────────────────────────────── */
++
++    /*
++     * We place the new task to the leftmost position in the tree
++     * so that it gets an early opportunity to run.
++     */
++    se->vruntime = max_vruntime(se->vruntime, vruntime);
+ }
+ 
+ static void check_enqueue_throttle(struct cfs_rq *cfs_rq);
