@@ -1,66 +1,90 @@
 # Enhancing and Experimenting with the Linux Scheduler
-===
-# group1
+-------------------------------------------------------
+## Group 1
 
-Author:  
+**Author:**  
 - Ali Aramnia — s338956@studenti.polito.it  
-  
 
-Project Name: Blue  
-GitHub Page: [aliaramnia.github.io](https://aliaramnia.github.io)  
-University: Politecnico di Torino (POLITO)  
-Course: Operating Systems – 2025  
+**Project Name:** Blue  
+**GitHub Page:** https://aliaramnia.github.io  
+**University:** Politecnico di Torino (POLITO)  
+**Course:** Operating Systems – 2025  
 
-Supervisor:  
-Professor Stefano Di Carlo  
-stefano.dicarlo@polito.it  
+**Supervisor:**  
+- Professor Stefano Di Carlo  
+- stefano.dicarlo@polito.it  
 
 ---
 
 ## 📘 Project Overview
-This project focuses on enhancing and experimenting with the Linux process scheduler, in particular the Completely Fair Scheduler (CFS).  
-The aim is to explore how modern operating systems schedule processes, and to implement meaningful extensions that improve performance, fairness, or responsiveness.
+
+This project focuses on enhancing and experimenting with the Linux process scheduler, specifically the **Completely Fair Scheduler (CFS)** in **Linux Kernel 5.15**.
+
+The main contribution of this work is the design and implementation of a **dynamic I/O Boost mechanism** for CFS.  
+The goal is to improve system responsiveness and fairness in mixed CPU-bound and I/O-bound workloads by temporarily prioritizing I/O-intensive tasks.
 
 ---
 
 ## 🎯 Objectives
+
 1. Gain hands-on experience with Linux kernel development.  
-2. Understand the internal design of the Linux scheduler (CFS).  
-3. Implement and test custom scheduling policies or improvements.  
+2. Understand the internal design and behavior of the Linux CFS scheduler.  
+3. Design and implement a custom scheduling enhancement (I/O Boost).  
 4. Benchmark and compare the modified scheduler against the baseline Linux CFS.  
 
 ---
 
 ## 🧠 Learning Outcomes
+
 By completing this project, students will be able to:
-- Describe the architecture of the Linux scheduler.  
-- Modify and recompile the Linux kernel.  
-- Design and evaluate scheduling algorithms.  
-- Collect, log, and interpret scheduling metrics.  
+
+- Describe the architecture of the Linux scheduler and CFS internals.  
+- Modify, compile, and deploy a custom Linux kernel.  
+- Design and evaluate scheduling policies for real workloads.  
+- Collect, log, and analyze scheduling metrics and performance data.  
 
 ---
 
-## ⚙️ Development Environment
+## 🚀 Project Description: I/O Boost for CFS
 
-| Component | Description |
-|----------|-------------|
-| OS | Ubuntu (VirtualBox VM) |
-| Kernel | Linux 5.15  |
-| Virtualization | QEMU / VirtualBox |
-| VCS | Git + GitLab (course server) |
-| Repository | https://baltig.polito.it/os2024/group1.git |
+The project enhances the **Completely Fair Scheduler (CFS)** by introducing a **dynamic I/O Boost mechanism**.
+
+### Motivation
+
+In the default CFS implementation, I/O-bound tasks may suffer from reduced responsiveness when competing with CPU-bound tasks.  
+This project addresses the issue by detecting I/O-bound behavior and temporarily boosting task priority after I/O wait phases.
+
+### Core Idea
+
+- Tasks that frequently block for I/O are detected during wait states.
+- These tasks receive a temporary priority boost by **reducing their `vruntime`**.
+- The boost is **adaptive**, **bounded**, and **rate-limited** to prevent starvation or unfairness.
 
 ---
 
-## 🧩 Project Structure
+## 🔧 Key Scheduler Modifications
 
-```text
-Enhancing_and_Experimenting_with_the_Linux_Scheduler/
-├── report/                # Final report 
-├── presentation/          # Slides for oral exam (PDF)
-├── scripts/               # Benchmark / automation scripts
-├── patches/               # Kernel patch files
-├── benchmarks/            # Results of experiments
-├── logs/                  # Scheduler/debug logs
-├── kernel_patches/        # Modified scheduler source / extra code
-└── README.md              # This file
+The following changes were introduced to the Linux kernel scheduler:
+
+- Added new fields to `struct sched_entity`:
+  - `io_wait_weight`
+  - `last_boost_time`
+- Modified `update_curr()`:
+  - Weighted increment/decrement of `io_wait_weight` based on task behavior.
+- Modified `place_entity()`:
+  - Adaptive `vruntime` reduction (boost) for I/O-bound tasks.
+  - Cooldown mechanism to avoid excessive boosting.
+  - Maximum boost cap to preserve fairness.
+
+---
+
+## ⚙️ Tunable Parameters
+
+The I/O Boost mechanism is controlled using the following parameters:
+
+```c
+#define COOLDOWN_NS             6234789ULL
+#define WEIGHT_THRESHOLD        5
+#define BOOST_PER_WEIGHT_NS     1378923ULL
+#define MAX_BOOST_NS            9432176ULL
+#define WEIGHT_CAP              18
